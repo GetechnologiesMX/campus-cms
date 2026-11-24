@@ -38,6 +38,7 @@ INSTALLED_APPS = [
     "sales",
     "agreements",
     "promotions",
+    "certificates",
 ]
 
 MIDDLEWARE = [

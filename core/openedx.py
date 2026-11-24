@@ -40,9 +40,11 @@ def _timeout(default):
 
 
 class OpenEdxError(Exception):
-    def __init__(self, message, status_code=None):
+    def __init__(self, message, status_code=None, body=None):
         super().__init__(message)
         self.status_code = status_code
+        # The response body, for callers that pass Open edX's own message on (e.g. a 400's "detail").
+        self.body = body
 
 
 def _access_token():
@@ -77,7 +79,9 @@ def request(method, url, **kwargs):
         # Callers handle OpenEdxError (e.g. "retry later"); a timeout must not become a 500.
         raise OpenEdxError(f"{method} {url} -> {type(exc).__name__}: {exc}") from exc
     if response.status_code >= 400:
-        raise OpenEdxError(f"{method} {url} -> {response.status_code}: {response.text[:300]}", response.status_code)
+        raise OpenEdxError(
+            f"{method} {url} -> {response.status_code}: {response.text[:300]}", response.status_code, response.text,
+        )
     return response.json() if response.content else None
 
 
