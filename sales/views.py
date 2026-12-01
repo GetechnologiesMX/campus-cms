@@ -1,9 +1,6 @@
-import json
 import logging
 from datetime import date, timedelta
 
-import stripe
-from django.conf import settings
 from django.db import IntegrityError
 from django.db.models import Q
 from django.http import HttpResponse
@@ -21,6 +18,7 @@ from core.permissions import IsContador
 
 from . import services
 from . import stats as sales_stats
+from .gateways import GatewayError, InvalidSignature, get_gateway
 from .models import Order, PaymentEvent
 
 log = logging.getLogger(__name__)
@@ -32,8 +30,8 @@ def checkout(request):
     POST /api/v1/checkout/  {"course_id": "course-v1:...", "code": "BUENFIN25" (optional)}
 
     Starts a purchase as the logged-in user, at the price with the running
-    offer or the discount code, and returns the Stripe Checkout URL. Access is
-    granted later, by the webhook, once Stripe confirms the payment.
+    offer or the discount code, and returns the payment gateway's checkout URL.
+    Access is granted later, by the webhook, once the gateway confirms the payment.
     A 100% code enrolls right away: {"order_id", "checkout_url": null, "enrolled": true}.
     Errors: {"code": "course_not_found" | "not_purchasable" | "already_owned" | "price_changed"
     | "enrollment_failed" | a discount code error (see promotions.pricing), "detail"}.
@@ -44,8 +42,8 @@ def checkout(request):
         order, checkout_url = services.create_checkout(request.user, course_id, code=code, ip=client_ip(request))
     except services.PurchaseError as exc:
         return Response({"code": exc.code, "detail": str(exc)}, status=exc.status)
-    except stripe.StripeError:
-        log.exception("Stripe rejected a checkout for %s", course_id)
+    except GatewayError:
+        log.exception("The payment gateway rejected a checkout for %s", course_id)
         return Response({"code": "payment_unavailable", "detail": "No se pudo iniciar el pago. Intenta de nuevo."},
                         status=502)
     return Response({"order_id": order.pk, "checkout_url": checkout_url, "enrolled": checkout_url is None},
@@ -69,32 +67,37 @@ class MyOrdersView(ListAPIView):
         return Order.objects.filter(user=self.request.user).select_related("product")
 
 
+# GatewayEvent.kind → handler. "ignored" has none: it's only recorded.
 HANDLERS = {
-    "checkout.session.completed": services.fulfill_checkout_session,
-    "checkout.session.async_payment_succeeded": services.fulfill_checkout_session,
-    "checkout.session.async_payment_failed": services.fail_checkout_session,
-    "checkout.session.expired": services.fail_checkout_session,
-    "charge.refunded": services.refund_charge,
+    "paid": services.record_paid,
+    "awaiting_payment": services.record_paid,
+    "failed": services.record_failed,
+    "refunded": services.record_refund,
 }
 
 
 @csrf_exempt
 @require_POST
-def stripe_webhook(request):
-    """POST /api/v1/webhooks/stripe/ — Stripe events, verified with the signing secret."""
-    payload = request.body.decode("utf-8")
+def payment_webhook(request, gateway):
+    """
+    POST /api/v1/webhooks/<gateway>/ — a payment gateway's events (Stripe:
+    /api/v1/webhooks/stripe/), verified by its adapter. 404 for an unknown
+    gateway, 400 for an invalid signature. Each event is processed once.
+    """
     try:
-        stripe.WebhookSignature.verify_header(
-            payload, request.headers.get("Stripe-Signature", ""), settings.STRIPE_WEBHOOK_SECRET, tolerance=300,
-        )
-    except stripe.SignatureVerificationError:
-        log.warning("Rejected Stripe webhook with an invalid signature")
+        adapter = get_gateway(gateway)
+    except KeyError:
+        return HttpResponse(status=404)
+    try:
+        event = adapter.parse_webhook(request.body, request.headers)
+    except InvalidSignature:
+        log.warning("Rejected %s webhook with an invalid signature", adapter.name)
         return HttpResponse(status=400)
 
-    event = json.loads(payload)
     try:
         record, _ = PaymentEvent.objects.get_or_create(
-            stripe_event_id=event["id"], defaults={"event_type": event["type"], "payload": event},
+            gateway=event.gateway, external_id=event.external_id,
+            defaults={"event_type": event.type, "payload": event.payload},
         )
     except IntegrityError:
         # The same event arriving twice at the same time: the other delivery handles it.
@@ -102,10 +105,10 @@ def stripe_webhook(request):
     if record.processed_at is not None:
         return HttpResponse(status=200)  # duplicate delivery
 
-    handler = HANDLERS.get(event["type"])
+    handler = HANDLERS.get(event.kind)
     if handler is not None:
-        # An exception here returns 500, so Stripe retries the event later.
-        record.order = handler(event["data"]["object"])
+        # An exception here returns 500, so the gateway retries the event later.
+        record.order = handler(event)
     record.processed_at = timezone.now()
     record.save(update_fields=["order", "processed_at"])
     return HttpResponse(status=200)

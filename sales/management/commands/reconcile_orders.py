@@ -1,11 +1,10 @@
 """
-Makes orders, Stripe and Open edX agree. Safe to run any time; run it daily
+Makes orders, the payment gateways and Open edX agree. Safe to run any time; run it daily
 (cron, Kubernetes CronJob...) and after an Open edX outage.
 """
 from datetime import timedelta
 from urllib.parse import urlencode
 
-import stripe
 from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.db.models import Q
@@ -14,6 +13,7 @@ from django.utils import timezone
 from catalog.models import Product
 from core import openedx
 from sales import services
+from sales.gateways import get_gateway
 from sales.models import Order
 
 
@@ -25,7 +25,7 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--pending-hours", type=int, default=24,
-                            help="Check with Stripe pending orders older than this (default 24).")
+                            help="Check with their payment gateway pending orders older than this (default 24).")
 
     def handle(self, pending_hours, **options):
         self.retry_access()
@@ -50,20 +50,15 @@ class Command(BaseCommand):
 
     def settle_pending(self, age):
         orders = Order.objects.filter(
-            status=Order.Status.PENDING, stripe_checkout_session_id__isnull=False, created__lt=timezone.now() - age,
+            status=Order.Status.PENDING, gateway_checkout_id__isnull=False, created__lt=timezone.now() - age,
         )
         settled = 0
         for order in orders:
-            session = stripe.checkout.Session.retrieve(order.stripe_checkout_session_id,
-                                                       api_key=settings.STRIPE_SECRET_KEY).to_dict()
-            if session.get("status") == "complete" and session.get("payment_status") == "paid":
-                services.fulfill_checkout_session(session)
-            elif session.get("status") == "expired":
-                services.fail_checkout_session(session)
-            else:
+            checkout = get_gateway(order.gateway).get_checkout(order.gateway_checkout_id)
+            if services.settle_checkout(order, checkout) is None:
                 continue  # still open, or an OXXO voucher waiting to be paid
             settled += 1
-        self.stdout.write(f"Pendientes: {settled} resueltas con Stripe")
+        self.stdout.write(f"Pendientes: {settled} resueltas con la pasarela de pago")
 
     def report_unpaid_enrollments(self):
         course_keys = list(Product.objects.exclude(course_key=None).values_list("course_key", flat=True))

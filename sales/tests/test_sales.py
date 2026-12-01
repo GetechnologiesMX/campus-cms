@@ -26,13 +26,13 @@ def signed_post(client, event):
     payload = json.dumps(event)
     timestamp = int(time.time())
     signature = hmac.new(WEBHOOK_SECRET.encode(), f"{timestamp}.{payload}".encode(), hashlib.sha256).hexdigest()
-    return client.post(reverse("stripe-webhook"), data=payload, content_type="application/json",
+    return client.post(reverse("payment-webhook", args=["stripe"]), data=payload, content_type="application/json",
                        HTTP_STRIPE_SIGNATURE=f"t={timestamp},v1={signature}")
 
 
 def session_event(event_id, event_type, order, payment_status="paid", payment_intent="pi_123"):
     return {"id": event_id, "type": event_type, "data": {"object": {
-        "id": order.stripe_checkout_session_id, "object": "checkout.session",
+        "id": order.gateway_checkout_id, "object": "checkout.session",
         "client_reference_id": str(order.pk), "metadata": {"order_id": str(order.pk)},
         "payment_status": payment_status, "payment_intent": payment_intent,
     }}}
@@ -59,7 +59,7 @@ class SalesTestCase(TestCase):
 
     def make_order(self, **kwargs):
         defaults = dict(user=self.user, product=self.product, course_key=KEY, amount="1499.50",
-                        stripe_checkout_session_id="cs_test_1")
+                        gateway="stripe", gateway_checkout_id="cs_test_1")
         return Order.objects.create(**{**defaults, **kwargs})
 
     def checkout(self, course_id=KEY):
@@ -111,7 +111,7 @@ class CheckoutTests(SalesTestCase):
         create.assert_not_called()
 
     @mock.patch("stripe.checkout.Session.create")
-    @mock.patch("stripe.checkout.Session.retrieve", return_value=SimpleNamespace(status="open", url="https://checkout.stripe.test/1"))
+    @mock.patch("stripe.checkout.Session.retrieve", return_value=SimpleNamespace(id="cs_test_1", status="open", url="https://checkout.stripe.test/1"))
     def test_checkout_reuses_open_session(self, retrieve, create):
         order = self.make_order()
         response = self.checkout()
@@ -120,7 +120,7 @@ class CheckoutTests(SalesTestCase):
         create.assert_not_called()
 
     @mock.patch("stripe.checkout.Session.create", return_value=SimpleNamespace(id="cs_test_2", url="https://checkout.stripe.test/2"))
-    @mock.patch("stripe.checkout.Session.retrieve", return_value=SimpleNamespace(status="open", url="https://checkout.stripe.test/1"))
+    @mock.patch("stripe.checkout.Session.retrieve", return_value=SimpleNamespace(id="cs_test_1", status="open", url="https://checkout.stripe.test/1"))
     def test_price_change_makes_a_new_checkout(self, retrieve, create):
         self.make_order(amount="999")
         assert self.checkout().json()["checkout_url"] == "https://checkout.stripe.test/2"
@@ -130,7 +130,8 @@ class CheckoutTests(SalesTestCase):
     def test_paid_session_without_webhook_grants_access_instead_of_new_checkout(self, retrieve, create):
         order = self.make_order()
         session = session_event("evt_x", "checkout.session.completed", order)["data"]["object"]
-        retrieve.return_value = SimpleNamespace(status="complete", payment_status="paid", to_dict=lambda: session)
+        retrieve.return_value = SimpleNamespace(id=session["id"], url=None, status="complete", payment_status="paid",
+                                                 payment_intent=session["payment_intent"])
 
         response = self.checkout()
 
@@ -149,10 +150,29 @@ class CheckoutTests(SalesTestCase):
 
 class WebhookTests(SalesTestCase):
     def test_rejects_bad_signature(self):
-        response = self.client.post(reverse("stripe-webhook"), data="{}", content_type="application/json",
-                                    HTTP_STRIPE_SIGNATURE="t=1,v1=bad")
+        response = self.client.post(reverse("payment-webhook", args=["stripe"]), data="{}",
+                                    content_type="application/json", HTTP_STRIPE_SIGNATURE="t=1,v1=bad")
         assert response.status_code == 400
         assert not PaymentEvent.objects.exists()
+
+    def test_stripe_url_is_unchanged(self):
+        assert reverse("payment-webhook", args=["stripe"]) == "/api/v1/webhooks/stripe/"
+
+    def test_unknown_gateway_is_404(self):
+        response = self.client.post("/api/v1/webhooks/noexiste/", data="{}", content_type="application/json")
+        assert response.status_code == 404
+        assert not PaymentEvent.objects.exists()
+
+    def test_ignored_event_is_recorded_without_touching_orders(self):
+        order = self.make_order()
+        event = {"id": "evt_9", "type": "payment_intent.created", "data": {"object": {"object": "payment_intent"}}}
+        assert signed_post(self.client, event).status_code == 200
+        record = PaymentEvent.objects.get()
+        assert (record.gateway, record.external_id, record.event_type, record.order) == (
+            "stripe", "evt_9", "payment_intent.created", None)
+        assert record.processed_at is not None
+        order.refresh_from_db()
+        assert order.status == "pending"
 
     def test_card_payment_grants_access(self):
         order = self.make_order()
@@ -162,7 +182,7 @@ class WebhookTests(SalesTestCase):
         order.refresh_from_db()
         assert (order.status, order.access) == ("paid", "granted")
         assert order.paid_at is not None
-        assert order.stripe_payment_intent_id == "pi_123"
+        assert order.gateway_payment_id == "pi_123"
         assert self.enrollment() == {"mode": "verified", "is_active": True}
 
     def test_duplicate_event_is_processed_once(self):
@@ -173,6 +193,8 @@ class WebhookTests(SalesTestCase):
         assert signed_post(self.client, event).status_code == 200
         assert self.fake.calls == []
         assert PaymentEvent.objects.count() == 1
+        record = PaymentEvent.objects.get()
+        assert (record.gateway, record.external_id, record.order) == ("stripe", "evt_1", order)
 
     def test_oxxo_waits_for_async_payment(self):
         order = self.make_order()
@@ -227,7 +249,7 @@ class WebhookTests(SalesTestCase):
     def test_second_payment_for_same_course_is_refunded(self, refund_create):
         first = self.make_order()
         signed_post(self.client, session_event("evt_1", "checkout.session.completed", first))
-        second = self.make_order(stripe_checkout_session_id="cs_test_2")
+        second = self.make_order(gateway_checkout_id="cs_test_2")
         signed_post(self.client, session_event("evt_2", "checkout.session.completed", second, payment_intent="pi_456"))
 
         refund_create.assert_called_once()
@@ -289,15 +311,15 @@ class ReconcileTests(SalesTestCase):
     @mock.patch("stripe.checkout.Session.retrieve")
     def test_settles_old_pending_orders_with_stripe(self, retrieve):
         paid = self.make_order()
-        expired = self.make_order(stripe_checkout_session_id="cs_test_2")
-        recent = self.make_order(stripe_checkout_session_id="cs_test_3")
+        expired = self.make_order(gateway_checkout_id="cs_test_2")
+        recent = self.make_order(gateway_checkout_id="cs_test_3")
         Order.objects.filter(pk__in=[paid.pk, expired.pk]).update(created=timezone.now() - timedelta(hours=30))
         sessions = {
             "cs_test_1": {"status": "complete", "payment_status": "paid", "payment_intent": "pi_1",
                           "metadata": {"order_id": str(paid.pk)}},
             "cs_test_2": {"status": "expired", "payment_status": "unpaid", "metadata": {"order_id": str(expired.pk)}},
         }
-        retrieve.side_effect = lambda session_id, **kw: SimpleNamespace(to_dict=lambda: sessions[session_id])
+        retrieve.side_effect = lambda session_id, **kw: SimpleNamespace(id=session_id, url=None, **sessions[session_id])
 
         with self.lms_enrollments():
             out, _ = self.run_reconcile()

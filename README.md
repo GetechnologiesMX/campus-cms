@@ -1,9 +1,9 @@
 # campus-cms
 
 Back office for Campus (Django + DRF). The accountant creates courses, sets
-their price (MXN) and, later, sees sales and stats. It also sells them: Stripe
-checkout, webhooks, orders, and the course access in Open edX that comes with
-a payment. Open edX keeps the course
+their price (MXN) and, later, sees sales and stats. It also sells them:
+checkout through a payment gateway (Stripe today), webhooks, orders, and the
+course access in Open edX that comes with a payment. Open edX keeps the course
 content (authored in Studio), users, enrollments and progress; the CMS owns
 the product: price, sale status, marketing content, orders and payments.
 Both sides are linked by the course key (`course-v1:Org+Number+Run`).
@@ -62,7 +62,7 @@ make tutor ARGS="dev exec campus-cms python manage.py contador <username> --remo
 | POST | `/api/v1/promotions/quote/` | anyone (logged in: also the per-person limit) | `{"course_id", "code"?}` → `{list_price, discount, price, free, code, code_ignored, promotion}`; errors `{"code": "invalid_code" \| "not_started" \| "expired" \| "not_applicable" \| "sold_out" \| "already_used" \| "too_many_attempts" \| "not_purchasable"}` |
 | GET | `/api/v1/me/orders/` | logged in | The user's orders |
 | POST | `/api/v1/agreements/redeem/` | logged in | `{"code", "course_id"}` → `{"order_id", "course_id"}`; errors `{"code": "invalid_code" \| "expired" \| "course_not_included" \| "already_enrolled" \| "too_many_attempts" \| "unavailable" \| "enrollment_failed"}` |
-| POST | `/api/v1/webhooks/stripe/` | Stripe signature | Stripe events |
+| POST | `/api/v1/webhooks/{gateway}/` | the gateway's signature | Payment gateway events: `/api/v1/webhooks/stripe/` for Stripe. 404 for an unknown gateway, 400 for an invalid signature |
 | GET | `/api/v1/stats/?from=&to=` | contador | Dashboard figures for a period (dates `YYYY-MM-DD`, default last 30 days, up to a year) |
 | GET | `/api/v1/orders/` | contador | Every order, 50 per page; `?status=`, `?access=`, `?course_key=`, `?origin=`, `?promotion=` (id), `?q=` (username or email) |
 | GET, POST | `/api/v1/promotions/` | contador | Offers and discount codes, with `state` and `report` (uses, remaining, paid, refunded, revenue, discounts); `?q=`, `?kind=` |
@@ -115,33 +115,79 @@ price and image stay in the CMS. It can only be archived, not deleted.
 
 ## Sales
 
+All the gateway code lives in `sales/gateways/` (see "Payment gateways"
+below); `services.py` and the views only see the common interface.
+
 1. Campus' `/comprar/{course_id}` calls `POST /api/v1/checkout/` as the user: a
-   `pending` Order and a Stripe Checkout Session (price in centavos, MXN). An
-   open session for the same user, product and price is reused, so two tabs
-   don't make two payable checkouts.
-2. Stripe calls `POST /api/v1/webhooks/stripe/` (verified with the signing
-   secret, deduplicated by event id in `PaymentEvent`):
-   - `checkout.session.completed` (card, paid) → Order `paid`, then access.
-   - OXXO: `completed` arrives unpaid; `checkout.session.async_payment_succeeded` pays it.
-   - `checkout.session.expired` / `async_payment_failed` → Order `failed`.
-   - `charge.refunded` (full) → Order `refunded`, access removed. Partial refunds keep it.
-   - A second payment for a course already paid is refunded automatically.
+   `pending` Order (`origin = purchase`, `gateway` = `CAMPUS_CMS_PAYMENT_GATEWAY`)
+   and a checkout in that gateway (Stripe: a Checkout Session, price in
+   centavos, MXN). An open checkout for the same user, product and price is
+   reused, so two tabs don't make two payable checkouts. If the gateway fails,
+   the answer is 502 `payment_unavailable`.
+2. The gateway calls `POST /api/v1/webhooks/{gateway}/`. Its adapter verifies
+   the signature and turns the event into a `GatewayEvent` with a `kind`. Events
+   are deduplicated by `(gateway, external_id)` in `PaymentEvent`:
+   - `paid` → Order `paid`, then access. Stripe: `checkout.session.completed`
+     (card) and `checkout.session.async_payment_succeeded` (OXXO, paid later).
+   - `awaiting_payment` → nothing yet (Stripe: an OXXO voucher, `completed` unpaid).
+   - `failed` → Order `failed` (Stripe: `checkout.session.expired`, `async_payment_failed`).
+   - `refunded` (full) → Order `refunded`, access removed, found by
+     `(gateway, gateway_payment_id)`. Stripe: `charge.refunded`; partial
+     refunds are `ignored` and keep the access.
+   - `ignored` → only recorded.
+   - A second payment for a course already paid is refunded automatically
+     through the same gateway.
 3. **Access** is a separate field (`Order.access`): after the payment is saved,
    the CMS enrolls the buyer as `verified` through the LMS enrollment API (and
-   creates the course mode if missing). If Open edX fails, Stripe still gets a
-   200, the order stays `paid` with access `error`, and `reconcile_orders`
-   retries it.
+   creates the course mode if missing). If Open edX fails, the gateway still
+   gets a 200, the order stays `paid` with access `error`, and
+   `reconcile_orders` retries it.
 
 `reconcile_orders` (run it daily, and after an Open edX outage) retries access
-for paid/refunded orders, settles with Stripe pending orders older than 24 h
-whose webhook never came, and reports active `verified` enrollments with no
-paid order:
+for paid/refunded orders, settles pending orders older than 24 h whose webhook
+never came (asking each order's own gateway), and reports active `verified`
+enrollments with no paid order:
 
 ```bash
 make tutor ARGS="dev exec campus-cms python manage.py reconcile_orders"
 ```
 
 Stripe test webhooks reach the local CMS with `make stripe` (from `plataforma-equipo`).
+
+## Payment gateways
+
+`sales/gateways/` uses the adapter pattern:
+
+- `base.py`: the interface. `PaymentGateway` has `create_checkout`,
+  `get_checkout` (returns a `Checkout` whose `state` is `open`, `paid`,
+  `awaiting_payment` or `expired`), `refund` and `parse_webhook` (verifies the
+  signature and returns a `GatewayEvent`). Errors are `GatewayError`, and
+  `InvalidSignature` for webhooks.
+- `stripe.py`: `StripeGateway`, the only module that imports `stripe`.
+- `__init__.py`: the `GATEWAYS` registry and `get_gateway(name=None)`
+  (`None` → `settings.PAYMENT_GATEWAY`).
+
+Each order keeps the gateway that charged it (`Order.gateway`, empty for
+agreements and 100% codes) with `gateway_checkout_id` and `gateway_payment_id`.
+`PaymentEvent` stores `gateway`, `external_id` and the raw `event_type` and
+`payload`.
+
+Adding a gateway:
+
+1. Write `sales/gateways/<name>.py` with a `PaymentGateway` subclass whose
+   `name` is `<name>`. `parse_webhook` must map each of the gateway's event
+   types to a `kind` (`paid`, `awaiting_payment`, `failed`, `refunded`,
+   `ignored`) and fill `order_id` (sent as `metadata["order_id"]` at checkout)
+   or, for refunds, `payment_id`.
+2. Add it to `GATEWAYS` in `sales/gateways/__init__.py`.
+3. Point the gateway's webhooks to `/api/v1/webhooks/<name>/` and add its keys
+   as settings (and to `tutor/campuscms.py`).
+4. Add its tests. `sales/tests/test_gateway_contract.py` shows what the order
+   logic expects from a gateway, with an in-memory `FakeGateway`.
+
+New checkouts use `CAMPUS_CMS_PAYMENT_GATEWAY` (one gateway at a time); existing
+orders always go back to their own gateway. The minimum charge and the
+reservation time in `promotions/pricing.py` are still Stripe's.
 
 ## Company agreements (convenios)
 
@@ -174,7 +220,7 @@ the code is normalized (`acme 7k3p q9xd` works), checked (available, agreement
 active and not past its day, course included and created/on sale) and, unless
 the user already has the course, taken with a conditional `UPDATE` in the
 same transaction that creates the order (`origin = agreement`, amount 0) and
-enrolls the user with the same `sync_access` Stripe payments use. If Open edX
+enrolls the user with the same `sync_access` online payments use. If Open edX
 doesn't enroll them, everything rolls back and the code stays available.
 Open edX calls in that transaction time out after 8 s.
 
@@ -245,6 +291,7 @@ make tutor ARGS="dev exec campus-cms python manage.py test"
 | `CAMPUS_CMS_OPENEDX_JWT_ISSUER` | `http://local.openedx.io/oauth2` |
 | `CAMPUS_CMS_OPENEDX_JWT_AUDIENCE` | `openedx` |
 | `CAMPUS_CMS_COURSE_ORG` | `Campus` |
+| `CAMPUS_CMS_PAYMENT_GATEWAY` | `stripe` (gateway for new checkouts, a name in `sales.gateways.GATEWAYS`) |
 | `CAMPUS_CMS_STRIPE_SECRET_KEY` / `_WEBHOOK_SECRET` | `""` (from each machine's `.env`; test keys only) |
 | `CAMPUS_CMS_PUBLIC_SITE_URL` | `http://www.local.openedx.io:3000` (Stripe returns buyers to `/cursos/{course_key}`) |
 

@@ -1,19 +1,19 @@
 """
-Business logic: Stripe checkouts, and turning Stripe events into course access.
+Business logic: checkouts in the payment gateway, and turning its events into course access.
 
-The money (Order.status) is decided in a DB transaction from what Stripe says.
+The money (Order.status) is decided in a DB transaction from what the gateway
+says (sales.gateways: services.py never sees a gateway's own payloads).
 The access (Order.access) is granted afterwards through the Open edX API, so a
 slow or down Open edX never loses a payment: the order stays paid with
 access "error", and reconcile_orders retries it.
 
-Every function that reacts to Stripe is idempotent: Stripe retries webhooks and
-can deliver the same event more than once.
+Every function that reacts to the gateway is idempotent: gateways retry webhooks
+and can deliver the same event more than once.
 """
 import logging
 from datetime import timedelta
 from urllib.parse import quote
 
-import stripe
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -23,6 +23,7 @@ from catalog.models import Product
 from core import openedx
 from promotions import pricing
 
+from .gateways import GatewayError, GatewayEvent, get_gateway
 from .models import Order
 
 log = logging.getLogger(__name__)
@@ -47,28 +48,28 @@ def course_page_url(course_key):
 
 def _open_checkout(user, product, price_quote):
     """
-    Return ``(order, url)`` for the user's latest Stripe session for this product
-    if it can still be paid, so two tabs/clicks don't create two payable checkouts.
+    Return ``(order, url)`` for the user's latest checkout for this product if it
+    can still be paid, so two tabs/clicks don't create two payable checkouts.
     A different price or promotion makes a new checkout.
 
-    If that session was already paid but its webhook hasn't arrived (delayed, or
+    If that checkout was already paid but its webhook hasn't arrived (delayed, or
     no ``make stripe`` running locally), settle it now and report the course as owned.
     """
     order = Order.objects.filter(
-        user=user, product=product, status=Order.Status.PENDING, stripe_checkout_session_id__isnull=False,
+        user=user, product=product, status=Order.Status.PENDING, gateway_checkout_id__isnull=False,
     ).first()  # newest first (Meta.ordering)
     if order is None:
         return None
-    session = stripe.checkout.Session.retrieve(order.stripe_checkout_session_id, api_key=settings.STRIPE_SECRET_KEY)
-    if session.status == "complete" and session.payment_status == "paid":
-        order = fulfill_checkout_session(session.to_dict())
+    checkout = get_gateway(order.gateway).get_checkout(order.gateway_checkout_id)
+    if checkout.state == "paid":
+        order = settle_checkout(order, checkout)
         if order is not None and order.status == Order.Status.PAID:
             raise PurchaseError("already_owned", "Ya tienes este curso.", status=409)
         return None
-    if (session.status != "open" or order.amount != price_quote.price
+    if (checkout.state != "open" or order.amount != price_quote.price
             or order.promotion_id != getattr(price_quote.promotion, "pk", None)):
         return None
-    return order, session.url
+    return order, checkout.url
 
 
 def _promo_error(exc):
@@ -122,7 +123,7 @@ def _enroll_free(user, product, code):
 
 def create_checkout(user, course_key, code="", ip=None):
     """
-    Create a pending Order and its Stripe Checkout Session, at the price
+    Create a pending Order and its checkout in the payment gateway, at the price
     promotions.pricing gives (offer or discount ``code``). Returns
     ``(order, checkout_url)``; ``checkout_url`` is None when a 100% code
     enrolled the user right away.
@@ -145,8 +146,9 @@ def create_checkout(user, course_key, code="", ip=None):
     if price_quote.free:
         return _enroll_free(user, product, code), None
 
+    gateway = get_gateway()
     with transaction.atomic():
-        order = _new_order(user, product, code)
+        order = _new_order(user, product, code, gateway=gateway.name)
     if order.amount != price_quote.price:
         # The offer ended or the last use went in the meantime: don't charge
         # a price the buyer didn't see.
@@ -158,44 +160,27 @@ def create_checkout(user, course_key, code="", ip=None):
     metadata = {"order_id": str(order.pk), "course_id": course_key}
     if order.promotion_code:
         metadata["promotion_code"] = order.promotion_code
-    product_data = {"name": product.title}
+    description = ""
     if order.discount:
-        product_data["description"] = f"Precio de lista ${order.list_price:,.2f} MXN, descuento ${order.discount:,.2f}"
-    extra = {}
+        description = f"Precio de lista ${order.list_price:,.2f} MXN, descuento ${order.discount:,.2f}"
+    expires_at = None
     if order.promotion_id:
         # The use is reserved while the checkout is open: close it when the reservation ends.
-        extra["expires_at"] = int((timezone.now() + pricing.RESERVATION + timedelta(minutes=1)).timestamp())
+        expires_at = timezone.now() + pricing.RESERVATION + timedelta(minutes=1)
     try:
-        session = stripe.checkout.Session.create(
-            api_key=settings.STRIPE_SECRET_KEY,
-            mode="payment",
-            line_items=[{
-                "quantity": 1,
-                "price_data": {
-                    "currency": order.currency,
-                    # Stripe expects the smallest currency unit (centavos).
-                    "unit_amount": int(order.amount * 100),
-                    "product_data": product_data,
-                },
-            }],
-            customer_email=user.email or None,
-            client_reference_id=str(order.pk),
-            metadata=metadata,
-            payment_intent_data={"metadata": metadata},
-            success_url=f"{page}?payment=success",
-            cancel_url=f"{page}?payment=cancelled",
-            # Payment methods (card, OXXO...) are chosen in the Stripe Dashboard.
-            idempotency_key=f"campus-cms-order-{order.pk}",
-            **extra,
+        checkout = gateway.create_checkout(
+            order, title=product.title, description=description, customer_email=user.email,
+            success_url=f"{page}?payment=success", cancel_url=f"{page}?payment=cancelled",
+            expires_at=expires_at, metadata=metadata,
         )
-    except stripe.StripeError:
+    except GatewayError:
         # Free the reserved use right away.
         order.status = Order.Status.FAILED
         order.save(update_fields=["status", "modified"])
         raise
-    order.stripe_checkout_session_id = session.id
-    order.save(update_fields=["stripe_checkout_session_id", "modified"])
-    return order, session.url
+    order.gateway_checkout_id = checkout.id
+    order.save(update_fields=["gateway_checkout_id", "modified"])
+    return order, checkout.url
 
 
 # --- access in Open edX ----------------------------------------------------------
@@ -234,72 +219,70 @@ def sync_access(order):
     return order
 
 
-# --- Stripe events -------------------------------------------------------------
+# --- payment gateway events ------------------------------------------------------
+#
+# The handlers take a GatewayEvent (sales.gateways): what the webhook said,
+# already normalized by the gateway's adapter.
 
 
-def _order_from_session(session):
-    order_id = (session.get("metadata") or {}).get("order_id") or session.get("client_reference_id")
-    if not order_id:
+def _locked_order(event):
+    if event.order_id is None:
         return None
-    return Order.objects.select_for_update().select_related("user").filter(pk=order_id).first()
+    return Order.objects.select_for_update().select_related("user").filter(pk=event.order_id).first()
 
 
 @transaction.atomic
-def _record_payment(session):
-    order = _order_from_session(session)
+def _record_payment(event):
+    order = _locked_order(event)
     if order is None:
-        log.warning("Stripe session %s has no matching order", session.get("id"))
+        log.warning("%s checkout %s has no matching order", event.gateway, event.checkout_id)
         return None
-    if session.get("payment_status") != "paid":
-        # e.g. OXXO voucher created but not paid yet: wait for async_payment_succeeded.
-        log.info("Order %s: session %s not paid yet (%s)", order.pk, session.get("id"), session.get("payment_status"))
+    if event.kind != "paid":
+        # e.g. OXXO voucher created but not paid yet: wait for the payment event.
+        log.info("Order %s: checkout %s not paid yet (%s)", order.pk, event.checkout_id, event.kind)
         return order
     if order.status != Order.Status.PENDING:
         return order  # already handled (or refunded)
 
-    payment_intent = session.get("payment_intent") or ""
     already_paid = Order.objects.filter(
         user=order.user, product=order.product, status=Order.Status.PAID,
     ).exclude(pk=order.pk).exists()
     if already_paid:
         # Paid twice for the same course (two checkouts in two tabs, or an OXXO
         # voucher paid after a card). Give the money back automatically.
-        stripe.Refund.create(
-            api_key=settings.STRIPE_SECRET_KEY,
-            payment_intent=payment_intent,
-            idempotency_key=f"campus-cms-duplicate-{order.pk}",
-        )
+        get_gateway(order.gateway).refund(event.payment_id, idempotency_key=f"campus-cms-duplicate-{order.pk}")
         # The money did come in, and went straight back.
         order.status = Order.Status.REFUNDED
         order.paid_at = order.refunded_at = timezone.now()
-        order.stripe_payment_intent_id = payment_intent
-        order.save(update_fields=["status", "paid_at", "refunded_at", "stripe_payment_intent_id", "modified"])
+        order.gateway_payment_id = event.payment_id
+        order.save(update_fields=["status", "paid_at", "refunded_at", "gateway_payment_id", "modified"])
         log.warning("Order %s: duplicate payment for %s by %s refunded", order.pk, order.course_key, order.user.username)
         return order
 
     order.status = Order.Status.PAID
     order.paid_at = timezone.now()
-    order.stripe_payment_intent_id = payment_intent
-    order.save(update_fields=["status", "paid_at", "stripe_payment_intent_id", "modified"])
+    order.gateway_payment_id = event.payment_id
+    order.save(update_fields=["status", "paid_at", "gateway_payment_id", "modified"])
     log.info("Order %s paid: %s bought %s", order.pk, order.user.username, order.course_key)
     return order
 
 
-def fulfill_checkout_session(session):
+def record_paid(event):
     """
-    ``checkout.session.completed`` (cards) and ``checkout.session.async_payment_succeeded``
-    (OXXO, paid days later): mark the order paid, then give access.
+    ``paid`` (cards right away, OXXO days later): mark the order paid, then
+    give access. ``awaiting_payment`` (OXXO voucher created) only links the
+    event to its order.
     """
-    order = _record_payment(session)
+    order = _record_payment(event)
     if order is not None and order.status == Order.Status.PAID:
         sync_access(order)
     return order
 
 
 @transaction.atomic
-def fail_checkout_session(session):
+def record_failed(event):
     """The checkout expired or the async payment (OXXO) failed."""
-    order = _order_from_session(session)
+    order = _locked_order(event)
     if order is None or order.status != Order.Status.PENDING:
         return order
     order.status = Order.Status.FAILED
@@ -307,13 +290,13 @@ def fail_checkout_session(session):
     return order
 
 
-def refund_charge(charge):
-    """A full refund removes the access. Partial refunds keep it."""
-    if not charge.get("refunded"):
+def record_refund(event):
+    """A full refund removes the access. Adapters report partial refunds as ``ignored``: they keep it."""
+    if event.kind != "refunded" or not event.payment_id:
         return None
     with transaction.atomic():
         order = Order.objects.select_for_update().select_related("user").filter(
-            stripe_payment_intent_id=charge.get("payment_intent"), status=Order.Status.PAID,
+            gateway=event.gateway, gateway_payment_id=event.payment_id, status=Order.Status.PAID,
         ).first()
         if order is None:
             return None
@@ -322,3 +305,17 @@ def refund_charge(charge):
         order.save(update_fields=["status", "refunded_at", "modified"])
     log.info("Order %s refunded", order.pk)
     return sync_access(order)
+
+
+def settle_checkout(order, checkout):
+    """
+    Settle a pending order from its checkout as read from the gateway, for when
+    the webhook didn't arrive: paid or expired, like the webhook would have.
+    Returns the order, or None if the checkout is still open or awaiting payment.
+    """
+    kind = {"paid": "paid", "expired": "failed"}.get(checkout.state)
+    if kind is None:
+        return None
+    event = GatewayEvent(external_id="", type=f"checkout.{checkout.state}", kind=kind, order_id=order.pk,
+                         gateway=order.gateway, checkout_id=checkout.id, payment_id=checkout.payment_id)
+    return record_paid(event) if kind == "paid" else record_failed(event)
