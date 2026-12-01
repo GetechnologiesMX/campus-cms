@@ -127,6 +127,9 @@ OPENEDX_JWT_AUDIENCE = env("CAMPUS_CMS_OPENEDX_JWT_AUDIENCE", "openedx")
 # Organization of every course the CMS creates (first part of the course key).
 COURSE_ORG = env("CAMPUS_CMS_COURSE_ORG", "Campus")
 
+# Payment gateway for new checkouts (a name in sales.gateways.GATEWAYS).
+PAYMENT_GATEWAY = env("CAMPUS_CMS_PAYMENT_GATEWAY", default="stripe")
+
 # Stripe (test keys in development: sk_test_..., never sk_live_ in a repo).
 STRIPE_SECRET_KEY = env("CAMPUS_CMS_STRIPE_SECRET_KEY")
 STRIPE_WEBHOOK_SECRET = env("CAMPUS_CMS_STRIPE_WEBHOOK_SECRET")

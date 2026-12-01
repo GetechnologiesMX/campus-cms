@@ -33,6 +33,8 @@ hooks.Filters.CONFIG_DEFAULTS.add_items(
         ("CAMPUS_CMS_MYSQL_USERNAME", "campus_cms"),
         ("CAMPUS_CMS_SERVICE_USERNAME", "campus_cms_worker"),
         ("CAMPUS_CMS_OAUTH2_CLIENT_ID", "campus-cms-service"),
+        # Payment gateway for new checkouts (a name in sales.gateways.GATEWAYS).
+        ("CAMPUS_CMS_PAYMENT_GATEWAY", "stripe"),
         # Stripe keys come from each machine's .env (test keys only), never from the repo.
         ("CAMPUS_CMS_STRIPE_SECRET_KEY", ""),
         ("CAMPUS_CMS_STRIPE_WEBHOOK_SECRET", ""),
@@ -85,6 +87,7 @@ def _environment(dev: bool) -> str:
     CAMPUS_CMS_OPENEDX_JWT_PUBLIC_JWK_SET: '{{"keys": [{{"kid": "openedx", "kty": "RSA", "e": "{{{{ jwt_rsa_key.e|long_to_base64 }}}}", "n": "{{{{ jwt_rsa_key.n|long_to_base64 }}}}"}}]}}'
     CAMPUS_CMS_OPENEDX_JWT_ISSUER: "{{{{ JWT_COMMON_ISSUER }}}}"
     CAMPUS_CMS_OPENEDX_JWT_AUDIENCE: "{{{{ JWT_COMMON_AUDIENCE }}}}"
+    CAMPUS_CMS_PAYMENT_GATEWAY: "{{{{ CAMPUS_CMS_PAYMENT_GATEWAY }}}}"
     CAMPUS_CMS_STRIPE_SECRET_KEY: "{{{{ CAMPUS_CMS_STRIPE_SECRET_KEY }}}}"
     CAMPUS_CMS_STRIPE_WEBHOOK_SECRET: "{{{{ CAMPUS_CMS_STRIPE_WEBHOOK_SECRET }}}}"
     CAMPUS_CMS_PUBLIC_SITE_URL: "{{{{ CAMPUS_CMS_PUBLIC_SITE_URL }}}}"
