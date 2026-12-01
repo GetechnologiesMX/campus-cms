@@ -57,7 +57,7 @@ def _bucket(moment, weekly):
 
 
 def _sales():
-    return Order.objects.filter(origin=Order.Origin.STRIPE)
+    return Order.objects.filter(origin=Order.Origin.PURCHASE)
 
 
 def _totals(since, until):
@@ -66,7 +66,7 @@ def _totals(since, until):
     gross = sum((amount for amount, _ in paid), ZERO)
     refunded = sum(refunds, ZERO)
     discounts = Order.objects.filter(
-        origin__in=[Order.Origin.STRIPE, Order.Origin.PROMOTION], paid_at__gte=since, paid_at__lt=until,
+        origin__in=[Order.Origin.PURCHASE, Order.Origin.PROMOTION], paid_at__gte=since, paid_at__lt=until,
     ).aggregate(total=Sum("discount"))["total"] or ZERO
     return {
         "gross": gross,

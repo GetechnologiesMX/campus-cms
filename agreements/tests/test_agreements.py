@@ -68,7 +68,7 @@ class RedeemTests(AgreementSetup, TestCase):
         order = Order.objects.get(pk=response.json()["order_id"])
         assert (order.origin, order.amount, order.status, order.access) == (
             Order.Origin.AGREEMENT, 0, Order.Status.PAID, Order.Access.GRANTED)
-        assert order.paid_at is not None and order.stripe_checkout_session_id is None
+        assert order.paid_at is not None and order.gateway_checkout_id is None and order.gateway == ""
         self.code.refresh_from_db()
         assert (self.code.status, self.code.redeemed_by, self.code.product, self.code.order) == (
             CodigoConvenio.Status.USED, self.user, self.product, order)

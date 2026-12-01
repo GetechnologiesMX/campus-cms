@@ -229,7 +229,7 @@ class CheckoutWithPromotionTests(SalesTestCase):
         assert pricing.uses(promotion)[0] == 0
 
     @mock.patch("stripe.checkout.Session.create", return_value=SimpleNamespace(id="cs_2", url="https://stripe.test/2"))
-    @mock.patch("stripe.checkout.Session.retrieve", return_value=SimpleNamespace(status="open", url="https://stripe.test/1"))
+    @mock.patch("stripe.checkout.Session.retrieve", return_value=SimpleNamespace(id="cs_test_1", status="open", url="https://stripe.test/1"))
     def test_open_checkout_is_reused_only_with_the_same_promotion(self, retrieve, create):
         promotion = promo(products=[self.product])
         self.make_order(amount="1199.60", promotion=promotion)
