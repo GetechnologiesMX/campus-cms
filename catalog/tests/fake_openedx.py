@@ -11,6 +11,7 @@ class FakeOpenEdx:
         self.courses = {}      # course_key -> {"title", "pacing_type", "team", "details", "image"}
         self.modes = {}        # course_key -> {mode_slug: {...}}
         self.enrollments = {}  # (username, course_key) -> {"mode", "is_active"}
+        self.certificates = {}  # username -> list of what the LMS certificates API returns
         self.calls = []
         self.fail = set()      # step names that answer 500
 
@@ -88,6 +89,12 @@ class FakeOpenEdx:
             if method == "DELETE":
                 del modes[slug]
                 return None
+        if path.startswith("/api/certificates/v0/certificates/"):
+            self._check("certificates")
+            username = path.rstrip("/").rsplit("/", 1)[1]
+            if username not in self.certificates:
+                raise OpenEdxError("no certificates", 404)
+            return list(self.certificates[username])
         raise AssertionError(f"unexpected LMS call {method} {path}")
 
     def publish(self, course_key, course_end):

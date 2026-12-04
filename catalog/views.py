@@ -1,8 +1,11 @@
+from urllib.parse import quote
+
 from rest_framework import parsers, permissions, status, viewsets
-from rest_framework.decorators import action
+from rest_framework.decorators import action, api_view
 from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.response import Response
 
+from core import openedx
 from core.permissions import IsContador
 
 from . import openedx_sync
@@ -135,3 +138,32 @@ class CatalogViewSet(viewsets.ReadOnlyModelViewSet):
         else:
             statuses = (Product.Status.ON_SALE,)
         return Product.objects.filter(status__in=statuses, course_key__isnull=False).order_by("-created")
+
+
+@api_view(["GET"])
+def my_certificates(request):
+    """
+    GET /api/v1/me/certificates/ — the logged-in user's issued certificates, newest first.
+
+    Open edX issues and stores them; the CMS asks the LMS, as the service account,
+    and adds the course title it knows. ``download_url`` is what the LMS returns
+    (a path on the LMS, or a full URL): the caller points the browser at the LMS.
+    """
+    try:
+        issued = openedx.lms("GET", f"/api/certificates/v0/certificates/{quote(request.user.username)}/")
+    except openedx.OpenEdxError as exc:
+        if exc.status_code == 404:  # nothing issued for this user
+            return Response([])
+        raise OpenEdxUnavailable(str(exc)) from exc
+    issued = [item for item in issued or [] if item.get("status") == "downloadable"]
+    titles = dict(Product.objects.filter(course_key__in=[item["course_id"] for item in issued])
+                  .values_list("course_key", "title"))
+    issued.sort(key=lambda item: item.get("created_date") or "", reverse=True)
+    return Response([{
+        "course_key": item["course_id"],
+        "course_title": titles.get(item["course_id"]) or item.get("course_display_name") or item["course_id"],
+        "certificate_type": item.get("certificate_type"),
+        "issued": item.get("created_date"),
+        "grade": item.get("grade"),
+        "download_url": item.get("download_url"),
+    } for item in issued])

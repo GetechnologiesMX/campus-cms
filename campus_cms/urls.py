@@ -13,6 +13,7 @@ urlpatterns = [
     path("api/v1/", include("sales.urls")),
     path("api/v1/", include("agreements.urls")),
     path("api/v1/", include("promotions.urls")),
+    path("api/v1/", include("certificates.urls")),
 ]
 
 # Uploaded course images, a few hundred KB each: Django serves them in every
